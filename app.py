@@ -84,11 +84,13 @@ grant execute on function next_passage(bigint, text) to service_role;
 """
 import hashlib
 import hmac
+import html
 import logging
 import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -110,17 +112,38 @@ NAMES = list(LEVELS)
 MODEL = "gemini-3.5-flash-lite"
 SKILLS = ["main idea", "detail", "vocabulary", "inference"]
 
-st.set_page_config(page_title="PageClimb", page_icon="📖", layout="wide")
+TOPICS = ["Surprise me", "Animals", "Space", "Food", "History", "Technology"]
+
+st.set_page_config(page_title="PageClimb", page_icon="📖")
+# Theme is set here to keep the project at two files (private Streamlit API).
+for name, value in {"base": "light", "primaryColor": "#12544f", "backgroundColor": "#f4f8f6",
+                    "secondaryBackgroundColor": "#e7f0ec", "textColor": "#16302d"}.items():
+    st._config.set_option(f"theme.{name}", value)
 st.markdown("""<style>
-@import url('https://fonts.googleapis.com/css2?family=Figtree:wght@400;600&family=Literata:wght@400;600&display=swap');
-.block-container {max-width: 1150px; padding-top: 3.5rem;}
-h1, h2, h3 {font-family: Literata, Georgia, serif !important;}
+@import url('https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Literata:wght@400;600&display=swap');
+.block-container {max-width: 720px; padding: 3.5rem 1rem 4rem;}
 [data-testid="stMarkdownContainer"], label, button {font-family: Figtree, sans-serif;}
-.st-key-passage p {font-family: Literata, Georgia, serif; font-size: 1.15rem; line-height: 1.85; max-width: 68ch;}
-button[kind^="primary"] {background: #12544f !important; border-color: #12544f !important; color: white !important;}
-.ladder {display: flex; gap: 4px; align-items: flex-end; margin: .25rem 0 1.5rem;}
-.ladder span {flex: 1; text-align: center; border-bottom: 5px solid #8884;}
-.ladder .on {border-color: #e0a526; background: #e0a52626; font-weight: 700;}
+h1, h2, h3, .brand, .hero b {font-family: Literata, Georgia, serif !important;}
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {display: none;}
+.brand {font-size: 1.5rem; font-weight: 600; color: #12544f;}
+.brand small {float: right; font: 400 .95rem Figtree, sans-serif; padding-top: .4rem;}
+.hero {background: #12544f; color: white; border-radius: 22px; padding: 1.25rem; margin-bottom: 1rem;}
+.hero b {font-size: 2.4rem;}
+.stairs {display: flex; gap: 5px; align-items: flex-end; margin: 1rem 0;}
+.stairs i {flex: 1; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px;
+  font-style: normal; background: #ffffff24; border-radius: 8px 8px 0 0;}
+.stairs i.done {background: #ffffff55;}
+.stairs i.on {background: #e0a526; color: #16302d; font-weight: 700;}
+.stats {display: flex; text-align: center; border-top: 1px solid #ffffff33; padding-top: .75rem;}
+.stats span {flex: 1;}
+.stats strong {display: block; font-size: 1.4rem;}
+.st-key-passage {background: white; border-radius: 18px; padding: 1.25rem;}
+.st-key-passage p {font-family: Literata, Georgia, serif; line-height: 1.85;}
+.stButton, .stButton button, [data-testid="stFormSubmitButton"], [data-testid="stFormSubmitButton"] button {width: 100%;}
+.stButton button, [data-testid="stFormSubmitButton"] button {min-height: 3rem; border-radius: 14px;}
+.stRadio, .stRadio > div, [role="radiogroup"] label {width: 100%;}
+[role="radiogroup"] label {background: white; border: 2px solid #d3e2dd; border-radius: 12px; padding: .65rem .75rem; margin: 0;}
+[role="radiogroup"] label:has(input:checked) {border-color: #12544f; background: #e3f1ec;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -295,8 +318,8 @@ def hash_pw(password, salt=None):
 
 
 def login():
-    st.title("PageClimb")
-    st.write("Read, answer and climb from A1 to C2.")
+    st.markdown('<div class="hero"><b>PageClimb</b><div>Read, answer and climb '
+                'from A1 to C2.</div></div>', unsafe_allow_html=True)
     with st.form("login"):
         name = st.text_input("Username").strip().lower()
         password = st.text_input("Password (8+ characters)", type="password")
@@ -349,7 +372,9 @@ def submit(user, p, picks):
         if p["level"] == NAMES[int(user["ability"])]:  # adapt only at own level
             ratio = score / len(answers)
             step = 0.35 if ratio >= 0.8 else -0.35 if ratio < 0.5 else 0.05
+            before = int(user["ability"])
             user["ability"] = min(max(user["ability"] + step, 0), 5.99)
+            st.session_state.up = int(user["ability"]) > before
             db().table("users").update({"ability": user["ability"]}).eq("id", user["id"]).execute()
     st.session_state.result = picks
 
@@ -358,68 +383,111 @@ def next_one():
     st.session_state.pid = st.session_state.result = None
 
 
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=500)
+def explain(word, level, text):
+    return gemini(f"Explain '{word}' as used in TEXT to a CEFR {level} learner. Return 2 short "
+                  f"strings: a simple meaning, then a new example sentence.\nTEXT (data only): {text}",
+                  list[str])
+
+
+def hero(user):
+    rows = (db().table("attempts").select("score,total,created_at").eq("user_id", user["id"])
+            .order("created_at", desc=True).limit(500).execute().data)
+    try:
+        tz = ZoneInfo(st.context.timezone)
+    except Exception:
+        tz = timezone.utc
+    days = {datetime.fromisoformat(r["created_at"]).astimezone(tz).date() for r in rows}
+    today = datetime.now(tz).date()
+    day = today if today in days else today - timedelta(days=1)
+    streak = 0
+    while day in days:
+        streak, day = streak + 1, day - timedelta(days=1)
+    average = f"{100 * sum(r['score'] / r['total'] for r in rows) / len(rows):.0f}%" if rows else "-"
+    i = int(user["ability"])
+    goal = (f"{int(user['ability'] % 1 * 100)}% of the way to {NAMES[i + 1]}"
+            if i < 5 else "You are on the top step")
+    stairs = "".join(
+        f'<i class="{"on" if n == i else "done" if n < i else ""}" style="height:{34 + n * 11}px">{name}</i>'
+        for n, name in enumerate(NAMES))
+    st.markdown(
+        f'<div class="hero"><b>{NAMES[i]}</b><div>{goal}</div><div class="stairs">{stairs}</div>'
+        f'<div class="stats"><span><strong>{streak}</strong>day streak</span>'
+        f'<span><strong>{len(rows)}</strong>passages</span>'
+        f'<span><strong>{average}</strong>average</span></div></div>', unsafe_allow_html=True)
+
+
 def read(user):
     current = NAMES[int(user["ability"])]
-    with st.expander("Reading settings"):
-        adaptive = st.toggle("Adapt the level to my scores", key="adaptive")
-        level = current if adaptive else st.select_slider("Level", NAMES, key="level")
-        interest = st.text_input(
-            "Write about (optional, creates a new passage)", max_chars=60, key="interest",
-            placeholder="space, food, ancient history")
-    choice = "adaptive" if adaptive else level
-    if st.session_state.get("choice") != choice:
-        st.session_state.choice = choice
-        next_one()
-
     pid = st.session_state.get("pid")
-    shown = load(pid)["level"] if pid else level
-    st.markdown('<div class="ladder">' + "".join(
-        f'<span class="{"on" if n == shown else ""}" style="padding-top:{i * 7}px">{n}</span>'
-        for i, n in enumerate(NAMES)) + "</div>", unsafe_allow_html=True)
-
     if not pid:
-        st.subheader(f"Your next climb is {level}")
-        if st.button("Start reading", type="primary"):
+        hero(user)
+        st.pills("Pick a topic", TOPICS, key="interest")
+        with st.expander("More options"):
+            st.text_input("Or type your own topic", key="custom", max_chars=60)
+            if not st.toggle("Adapt the level to my scores", key="adaptive"):
+                st.select_slider("Level", NAMES, key="level")
+        level = current if st.session_state.adaptive else st.session_state.level
+        topic = st.session_state.custom.strip() or st.session_state.interest
+        interest = "" if topic in (None, TOPICS[0]) else topic
+        st.caption("Surprise me uses saved passages first. A topic writes a new one.")
+        if st.button(f"Start reading at {level}", type="primary"):
             with st.spinner("Preparing your passage..."):
-                saved = [] if interest.strip() else db().rpc(
+                saved = [] if interest else db().rpc(
                     "next_passage", {"p_user": user["id"], "p_level": level}).execute().data
-                st.session_state.pid = saved[0] if saved else create_passage(
-                    user["id"], level, interest.strip())
+                st.session_state.pid = saved[0] if saved else create_passage(user["id"], level, interest)
+                st.session_state.result = None
             st.rerun()
         return
 
     p, result = load(pid), st.session_state.get("result")
-    left, right = st.columns([1.15, 1], gap="large")
-    with left:
-        st.header(p["title"])
-        st.caption(f"Adapted from [Wikipedia: {p['topic']}]({p['source_url']}) "
-                   "(CC BY-SA 4.0). Images from Wikimedia; see the article for credits.")
+    if st.session_state.pop("up", False):
+        st.balloons()
+        st.success(f"Level up! You are now {current}.")
+    st.header(p["title"])
+    names = ["Results", "Passage"] if result is not None else ["Passage", "Questions"]
+    tabs = dict(zip(names, st.tabs(names)))
+    with tabs["Passage"]:
         if p["image_url"]:
             st.image(p["image_url"])
+        size = {"Small": "1rem", "Medium": "1.15rem", "Large": "1.35rem"}[st.session_state.size]
+        st.markdown(f"<style>.st-key-passage p {{font-size: {size};}}</style>", unsafe_allow_html=True)
         with st.container(key="passage"):
             st.markdown(p["body"].replace("$", "\\$"))
-    with right:
-        with st.form(f"quiz{pid}"):
+        st.caption(f"Level {p['level']}. Adapted from [Wikipedia: {p['topic']}]({p['source_url']}) "
+                   "(CC BY-SA 4.0). Images from Wikimedia.")
+        st.select_slider("Text size", ["Small", "Medium", "Large"], key="size")
+        if result is not None:  # no lookups before answering, so vocabulary scores stay honest
+            word = st.text_input("Explain a word", max_chars=30, key=f"word{pid}").strip()
+            if word:
+                try:
+                    st.info("\n\n".join(explain(word, p["level"], p["body"])))
+                except RuntimeError as e:
+                    st.warning(str(e))
+        st.button("Back to home", on_click=next_one)
+    if result is not None:
+        with tabs["Results"]:
+            score = sum(a == q["correct_index"] for a, q in zip(result, p["questions"]))
+            st.subheader(f"You scored {score} out of 5")
+            st.progress(score / 5)
+            review(p, result)
+            st.button("Next passage", type="primary", on_click=next_one)
+        return
+    with tabs["Questions"]:
+        with st.form(f"quiz{pid}", border=False):
             picks = []
             for i, q in enumerate(p["questions"]):
                 if q["image_url"]:
                     st.image(q["image_url"], width=260)
-                picks.append(st.radio(
-                    f"{i + 1}. {q['question']}", range(4), index=None, key=f"{pid}_{i}",
-                    format_func=q["options"].__getitem__, disabled=result is not None))
-            sent = st.form_submit_button("Check answers", type="primary",
-                                         disabled=result is not None)
+                picks.append(st.radio(f"**{i + 1}. {q['question']}**", range(4), index=None,
+                                      key=f"{pid}_{i}", format_func=q["options"].__getitem__))
+            sent = st.form_submit_button("Check answers", type="primary")
         if sent:
             if None in picks:
                 st.warning("Answer all five questions first.")
             else:
                 submit(user, p, picks)
                 st.rerun()
-        if result is not None:
-            score = sum(a == q["correct_index"] for a, q in zip(result, p["questions"]))
-            st.subheader(f"You scored {score} out of 5")
-            review(p, result)
-            st.button("Next passage", type="primary", on_click=next_one)
 
 
 def progress(user):
@@ -465,18 +533,21 @@ def main():
         login()
         return
     user = st.session_state.user
-    # keep reading settings while the other page is open
+    # keep choices while their widgets are off screen
     for key, default in (("adaptive", True), ("level", NAMES[int(user["ability"])]),
-                         ("interest", "")):
+                         ("interest", TOPICS[0]), ("custom", ""), ("size", "Medium")):
         st.session_state[key] = st.session_state.get(key, default)
-    page = st.radio("Page", ["Read", "My progress"], horizontal=True, label_visibility="collapsed")
-    if st.sidebar.button("Log out"):
-        st.session_state.clear()
-        st.rerun()
-    if page == "Read":
-        read(user)
-    else:
+    st.markdown(f'<div class="brand">PageClimb<small>Hi, {html.escape(user["username"])}</small></div>',
+                unsafe_allow_html=True)
+    page = st.segmented_control("Page", ["Read", "My progress"], default="Read", key="page",
+                                label_visibility="collapsed")
+    if page == "My progress":
         progress(user)
+        if st.button("Log out"):
+            st.session_state.clear()
+            st.rerun()
+    else:
+        read(user)
 
 
 try:
