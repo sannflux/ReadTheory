@@ -59,6 +59,11 @@ create table attempts (
   created_at timestamptz not null default now(),
   unique (user_id, passage_id)
 );
+create table seen (
+  user_id bigint not null references users on delete cascade,
+  passage_id bigint not null references passages on delete cascade,
+  primary key (user_id, passage_id)
+);
 create index on attempts (user_id, created_at desc);
 create index on passages (level);
 create index on passages (created_by, created_at);
@@ -69,7 +74,8 @@ returns setof bigint language sql as $$
   where p.level = p_level
     and exists (select 1 from questions q where q.passage_id = p.id)
     and not exists (
-    select 1 from attempts a where a.user_id = p_user and a.passage_id = p.id)
+      select 1 from seen v join passages s on s.id = v.passage_id
+      where v.user_id = p_user and s.topic = p.topic)
   order by random() limit 1
 $$;
 
@@ -77,6 +83,7 @@ alter table users enable row level security;
 alter table passages enable row level security;
 alter table questions enable row level security;
 alter table attempts enable row level security;
+alter table seen enable row level security;
 grant usage on schema public to service_role;
 grant all on all tables in schema public to service_role;
 grant all on all sequences in schema public to service_role;
@@ -88,6 +95,7 @@ import html
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -246,6 +254,8 @@ def create_passage(uid, level, interest):
         raise RuntimeError("You reached today's limit for new passages. Saved passages still work.")
     used = [r["topic"] for r in db().table("passages").select("topic").eq("level", level)
             .order("id", desc=True).limit(100).execute().data]
+    mine = db().table("seen").select("passages(topic)").eq("user_id", uid).limit(1000).execute().data
+    used += [r["passages"]["topic"] for r in mine]  # any level
     topics = gemini(
         f"Suggest 6 Wikipedia article titles for a CEFR {level} English reading lesson. "
         f"Interest: {interest or 'vary between science, nature, history and culture'}. "
@@ -262,6 +272,7 @@ def create_passage(uid, level, interest):
     words, style = LEVELS[level]
     lesson = gemini(f"""Write an original English reading lesson at CEFR {level}.
 Passage: about {words} words, {style}. Use only facts from SOURCE, in your own words.
+Split the passage into 3-5 short paragraphs separated by blank lines.
 Then write 5 new multiple-choice questions, ordered from difficulty 1 (easy) to 3 (hard).
 skill is one of {SKILLS}; cover all four. Each has exactly 4 distinct options,
 one correct (correct_index 0-3), and a short explanation citing the passage.
@@ -350,6 +361,16 @@ def login():
 
 
 # ---------- Reading ----------
+def show_passage(body):
+    """Show the passage in paragraphs."""
+    body = body.replace("\\n", "\n")  # literal \n from the AI
+    parts = [x.strip() for x in re.split(r"\n+", body) if x.strip()]
+    if len(parts) == 1:  # no breaks (older passages): group 3 sentences
+        s = re.split(r"(?<=[.!?])\s+", parts[0])
+        parts = [" ".join(s[i:i + 3]) for i in range(0, len(s), 3)]
+    st.markdown("\n\n".join(parts).replace("$", "\\$"))
+
+
 def review(p, picks):
     for q, pick in zip(p["questions"], picks):
         box = st.success if pick == q["correct_index"] else st.error
@@ -436,6 +457,8 @@ def read(user):
                 saved = [] if interest else db().rpc(
                     "next_passage", {"p_user": user["id"], "p_level": level}).execute().data
                 st.session_state.pid = saved[0] if saved else create_passage(user["id"], level, interest)
+                db().table("seen").upsert(
+                    {"user_id": user["id"], "passage_id": st.session_state.pid}).execute()
                 st.session_state.result = None
             st.rerun()
         return
@@ -453,7 +476,7 @@ def read(user):
         size = {"Small": "1rem", "Medium": "1.15rem", "Large": "1.35rem"}[st.session_state.size]
         st.markdown(f"<style>.st-key-passage p {{font-size: {size};}}</style>", unsafe_allow_html=True)
         with st.container(key="passage"):
-            st.markdown(p["body"].replace("$", "\\$"))
+            show_passage(p["body"])
         st.caption(f"Level {p['level']}. Adapted from [Wikipedia: {p['topic']}]({p['source_url']}) "
                    "(CC BY-SA 4.0). Images from Wikimedia.")
         st.select_slider("Text size", ["Small", "Medium", "Large"], key="size")
@@ -524,7 +547,7 @@ def progress(user):
         f"{rows[i]['passages']['title']} ({rows[i]['score']}/{rows[i]['total']})")
     if i is not None:
         p = load(rows[i]["passage_id"])
-        st.markdown(p["body"].replace("$", "\\$"))
+        show_passage(p["body"])
         review(p, [x["pick"] for x in rows[i]["answers"]])
 
 
