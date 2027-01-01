@@ -12,6 +12,14 @@ SUPABASE_URL = "https://YOUR-PROJECT.supabase.co"
 SUPABASE_KEY = "your secret or service_role key"   # never commit this
 DAILY_LIMIT = 10                            # new passages per user per 24h
 
+# Optional Google login. Keep this block LAST in your secrets.
+[auth]
+redirect_uri = "https://YOUR-APP.streamlit.app/oauth2callback"
+cookie_secret = "a long random string"
+client_id = "from Google Cloud"
+client_secret = "from Google Cloud"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+
 4. Local: pip install -r requirements.txt && streamlit run app.py
    Online: push both files to GitHub, then deploy at https://share.streamlit.io
 
@@ -21,6 +29,7 @@ create table users (
   id bigint generated always as identity primary key,
   username text unique not null,
   pw_hash text not null,
+  google_sub text unique,
   ability real not null default 1.5,
   created_at timestamptz not null default now()
 );
@@ -328,9 +337,28 @@ def hash_pw(password, salt=None):
     return f"{salt}${digest.hex()}"
 
 
+def check_password(name, password):
+    found = db().table("users").select("*").eq("username", name).execute().data
+    if found and hmac.compare_digest(
+            hash_pw(password, found[0]["pw_hash"].split("$")[0]), found[0]["pw_hash"]):
+        return found[0]
+    time.sleep(1)
+    return None
+
+
+def new_user(name, level, **fields):
+    if db().table("users").select("id").eq("username", name).execute().data:
+        return None
+    return db().table("users").insert(
+        {"username": name, "ability": NAMES.index(level) + 0.5, **fields}).execute().data[0]
+
+
 def login():
     st.markdown('<div class="hero"><b>PageClimb</b><div>Read, answer and climb '
                 'from A1 to C2.</div></div>', unsafe_allow_html=True)
+    if "auth" in st.secrets:
+        st.button("Log in with Google", type="primary", on_click=st.login)
+        st.caption("Google keeps you logged in. A password login ends when you refresh.")
     with st.form("login"):
         name = st.text_input("Username").strip().lower()
         password = st.text_input("Password (8+ characters)", type="password")
@@ -343,20 +371,52 @@ def login():
     if len(name) < 3 or len(password) < 8:
         st.error("Use at least 3 characters for the username and 8 for the password.")
         return
-    found = db().table("users").select("*").eq("username", name).execute().data
     if create:
-        if found:
-            st.error("That username is taken. Choose another.")
-            return
-        found = db().table("users").insert({
-            "username": name, "pw_hash": hash_pw(password),
-            "ability": NAMES.index(start) + 0.5}).execute().data
-    elif not found or not hmac.compare_digest(
-            hash_pw(password, found[0]["pw_hash"].split("$")[0]), found[0]["pw_hash"]):
-        time.sleep(1)
-        st.error("Wrong username or password.")
+        user = new_user(name, start, pw_hash=hash_pw(password))
+    else:
+        user = check_password(name, password)
+    if not user:
+        st.error("That username is taken. Choose another." if create
+                 else "Wrong username or password.")
         return
-    st.session_state.user = found[0]
+    st.session_state.user = user
+    st.rerun()
+
+
+def google_login():
+    """Find this Google user's account, or link or create one."""
+    sub = st.user["sub"]
+    found = db().table("users").select("*").eq("google_sub", sub).execute().data
+    if found:
+        st.session_state.user = found[0]
+        st.rerun()
+    st.subheader("One last step")
+    with st.form("google"):
+        name = st.text_input("Username").strip().lower()
+        password = st.text_input("Password (old accounts only)", type="password")
+        level = st.selectbox("Starting level (new accounts)", NAMES, index=1)
+        left, right = st.columns(2)
+        link = left.form_submit_button("Link old account", type="primary")
+        create = right.form_submit_button("I'm new")
+    st.button("Cancel", on_click=st.logout)
+    if not (link or create):
+        return
+    if len(name) < 3:
+        st.error("Use at least 3 characters for the username.")
+        return
+    if create:  # an empty pw_hash never matches a password
+        user = new_user(name, level, google_sub=sub, pw_hash="")
+    else:
+        user = check_password(name, password)
+        if user and user["google_sub"]:
+            user = None
+        if user:
+            db().table("users").update({"google_sub": sub}).eq("id", user["id"]).execute()
+    if not user:
+        st.error("That username is taken." if create
+                 else "Wrong details, or this account is already linked.")
+        return
+    st.session_state.user = user
     st.rerun()
 
 
@@ -438,11 +498,27 @@ def hero(user):
         f'<span><strong>{average}</strong>average</span></div></div>', unsafe_allow_html=True)
 
 
+def unfinished(uid):
+    """Up to 3 opened stories with no answers yet."""
+    done = {r["passage_id"] for r in
+            db().table("attempts").select("passage_id").eq("user_id", uid).execute().data}
+    opened = (db().table("seen").select("passage_id,passages(title,level)").eq("user_id", uid)
+              .order("passage_id", desc=True).execute().data)
+    return [r for r in opened if r["passage_id"] not in done][:3]
+
+
+def open_passage(pid):
+    st.session_state.pid, st.session_state.result = pid, None
+
+
 def read(user):
     current = NAMES[int(user["ability"])]
     pid = st.session_state.get("pid")
     if not pid:
         hero(user)
+        for r in unfinished(user["id"]):
+            st.button(f"Continue: {r['passages']['title']} ({r['passages']['level']})",
+                      key=f"go{r['passage_id']}", on_click=open_passage, args=(r["passage_id"],))
         st.pills("Pick a topic", TOPICS, key="interest")
         with st.expander("More options"):
             st.text_input("Or type your own topic", key="custom", max_chars=60)
@@ -552,8 +628,12 @@ def progress(user):
 
 
 def main():
+    google = "auth" in st.secrets and st.user.is_logged_in
     if "user" not in st.session_state:
-        login()
+        if google:
+            google_login()
+        else:
+            login()
         return
     user = st.session_state.user
     # keep choices while their widgets are off screen
@@ -568,7 +648,10 @@ def main():
         progress(user)
         if st.button("Log out"):
             st.session_state.clear()
-            st.rerun()
+            if google:
+                st.logout()
+            else:
+                st.rerun()
     else:
         read(user)
 
